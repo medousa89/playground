@@ -2,7 +2,7 @@
 import requests
 import xml.etree.ElementTree as ET
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urljoin
 from pathlib import Path
@@ -10,9 +10,9 @@ import argparse
 import sys
 
 
-# ==================================================
+# ==========================================
 # CONFIGURATION
-# ==================================================
+# ==========================================
 
 BASE_URL = "https://www.digea.gr"
 
@@ -22,13 +22,14 @@ API_EVENTS = BASE_URL + "/el/api/epg/get-events"
 
 ATHENS = ZoneInfo("Europe/Athens")
 
-OUTPUT_FILE = "epg.xml"
 DEFAULT_AREA = "pz9"
+DEFAULT_DAYS = 7
+OUTPUT_FILE = "epg.xml"
 
 
-# ==================================================
+# ==========================================
 # HTTP SESSION
-# ==================================================
+# ==========================================
 
 session = requests.Session()
 
@@ -39,9 +40,9 @@ session.headers.update({
 })
 
 
-# ==================================================
-# JSON HELPERS
-# ==================================================
+# ==========================================
+# API HELPERS
+# ==========================================
 
 def extract_list(data, *keys):
 
@@ -53,9 +54,7 @@ def extract_list(data, *keys):
             if isinstance(data.get(key), list):
                 return data[key]
 
-    raise ValueError(
-        "Unexpected API response structure"
-    )
+    raise ValueError("Unexpected API response structure")
 
 
 def api_get(url):
@@ -66,9 +65,9 @@ def api_get(url):
     return response.json()
 
 
-# ==================================================
-# GET AREAS
-# ==================================================
+# ==========================================
+# AREAS
+# ==========================================
 
 def get_areas():
 
@@ -79,9 +78,9 @@ def get_areas():
     )
 
 
-# ==================================================
-# GET CHANNELS
-# ==================================================
+# ==========================================
+# CHANNELS
+# ==========================================
 
 def get_channels(area_id):
 
@@ -97,9 +96,9 @@ def get_channels(area_id):
     ]
 
 
-# ==================================================
-# GET EVENTS
-# ==================================================
+# ==========================================
+# EVENTS
+# ==========================================
 
 def get_events(date):
 
@@ -123,9 +122,9 @@ def get_events(date):
     )
 
 
-# ==================================================
-# DATETIME CONVERSION
-# ==================================================
+# ==========================================
+# DATETIME
+# ==========================================
 
 def parse_digea_datetime(value):
 
@@ -141,9 +140,9 @@ def parse_digea_datetime(value):
     return dt.strftime("%Y%m%d%H%M%S %z")
 
 
-# ==================================================
-# ADD CHANNEL
-# ==================================================
+# ==========================================
+# CHANNEL XML
+# ==========================================
 
 def add_channel(root, channel):
 
@@ -164,28 +163,24 @@ def add_channel(root, channel):
     img = channel.get("img")
 
     if img:
-        logo_url = urljoin(BASE_URL + "/", img)
-
         ET.SubElement(
             ch,
             "icon",
-            {"src": logo_url}
+            {"src": urljoin(BASE_URL + "/", img)}
         )
 
 
-# ==================================================
-# ADD PROGRAMME
-# ==================================================
+# ==========================================
+# PROGRAMME XML
+# ==========================================
 
 def add_programme(root, event):
-
-    channel_id = str(event["channel_id"])
 
     programme = ET.SubElement(
         root,
         "programme",
         {
-            "channel": channel_id,
+            "channel": str(event["channel_id"]),
             "start": parse_digea_datetime(
                 event["actual_time"]
             ),
@@ -210,7 +205,15 @@ def add_programme(root, event):
             {"lang": "el"}
         ).text = synopsis
 
-    # Parental rating
+    event_id = event.get("event_id")
+
+    if event_id:
+        ET.SubElement(
+            programme,
+            "episode-num",
+            {"system": "onscreen"}
+        ).text = str(event_id)
+
     parental = event.get("parental_gre")
 
     if parental not in (None, "", "0", 0):
@@ -228,9 +231,41 @@ def add_programme(root, event):
     return programme
 
 
-# ==================================================
+# ==========================================
+# FETCH 7 DAYS
+# ==========================================
+
+def get_week_events(days):
+
+    all_events = {}
+    today = datetime.now(ATHENS).date()
+
+    for i in range(days):
+
+        current_date = today + timedelta(days=i)
+        date_str = current_date.strftime("%Y-%m-%d")
+
+        print(f"Downloading: {date_str}")
+
+        events = get_events(date_str)
+
+        for event in events:
+
+            key = (
+                str(event.get("channel_id")),
+                str(event.get("event_id"))
+            )
+
+            all_events[key] = event
+
+        print(f"  Events: {len(events)}")
+
+    return list(all_events.values())
+
+
+# ==========================================
 # CREATE XMLTV
-# ==================================================
+# ==========================================
 
 def create_epg(channels, events):
 
@@ -242,110 +277,99 @@ def create_epg(channels, events):
         }
     )
 
-    # Channels
     for channel in channels:
         add_channel(root, channel)
 
-    valid_channel_ids = {
+    valid_ids = {
         str(ch["id"]) for ch in channels
     }
 
-    # Sort events by channel and start time
-    events = sorted(
-        events,
+    events = [
+        event for event in events
+        if str(event.get("channel_id")) in valid_ids
+        and event.get("actual_time")
+        and event.get("end_time")
+    ]
+
+    events.sort(
         key=lambda e: (
-            str(e.get("channel_id", "")),
-            str(e.get("actual_time", ""))
+            str(e["channel_id"]),
+            str(e["actual_time"])
         )
     )
 
-    # Programmes
-    count = 0
-
     for event in events:
-
-        if str(event.get("channel_id")) not in valid_channel_ids:
-            continue
-
-        if not event.get("actual_time") or not event.get("end_time"):
-            continue
-
         add_programme(root, event)
-        count += 1
 
-    return ET.ElementTree(root), count
+    return ET.ElementTree(root), len(events)
 
 
-# ==================================================
+# ==========================================
 # MAIN
-# ==================================================
+# ==========================================
 
 def main():
 
-    parser = argparse.ArgumentParser(
-        description="DIGEA to XMLTV EPG generator"
-    )
+    parser = argparse.ArgumentParser()
 
     parser.add_argument(
         "--area",
-        default=DEFAULT_AREA,
-        help="DIGEA regional zone ID"
+        default=DEFAULT_AREA
     )
 
     parser.add_argument(
-        "--date",
-        default=datetime.now(ATHENS).strftime("%Y-%m-%d"),
-        help="EPG date YYYY-MM-DD"
+        "--days",
+        type=int,
+        default=DEFAULT_DAYS
     )
 
     parser.add_argument(
         "--output",
-        default=OUTPUT_FILE,
-        help="Output XMLTV filename"
+        default=OUTPUT_FILE
     )
 
     args = parser.parse_args()
 
+    if not 1 <= args.days <= 14:
+        parser.error("--days must be between 1 and 14")
+
     try:
 
-        print("DIGEA XMLTV Generator")
-        print("=====================")
+        print("\nDIGEA XMLTV 7 DAYS")
+        print("====================")
 
-        print("\n[1] Downloading areas...")
+        print("\nLoading areas...")
 
         areas = get_areas()
 
-        for area in areas:
-            print(
-                area.get("id"),
-                area.get("name")
+        if not any(
+            str(a.get("id")) == str(args.area)
+            for a in areas
+        ):
+            raise ValueError(
+                f"Unknown area: {args.area}"
             )
 
-        print("\n[2] Downloading channels...")
+        print("\nLoading channels...")
 
         channels = get_channels(args.area)
 
+        if not channels:
+            raise ValueError("No channels found")
+
         print("Channels:", len(channels))
 
-        if not channels:
-            raise RuntimeError(
-                "No channels found for area " + args.area
-            )
+        print("\nLoading events...")
 
-        print("\n[3] Downloading events...")
+        events = get_week_events(args.days)
 
-        events = get_events(args.date)
-
-        print("Total events:", len(events))
-
-        print("\n[4] Creating XMLTV...")
+        print("\nCreating XMLTV...")
 
         tree, count = create_epg(
             channels,
             events
         )
 
-        # Pretty XML
         ET.indent(tree, space="  ")
 
         tree.write(
@@ -354,13 +378,13 @@ def main():
             xml_declaration=True
         )
 
-        print("\n=====================")
-        print("SUCCESS!")
+        print("\nSUCCESS")
+        print("====================")
         print("Area:", args.area)
-        print("Date:", args.date)
+        print("Days:", args.days)
         print("Channels:", len(channels))
         print("Programmes:", count)
-        print("Output:", Path(args.output).resolve())
+        print("File:", Path(args.output).resolve())
 
     except requests.RequestException as exc:
 
