@@ -18,7 +18,7 @@ jobs:
   # This workflow contains a single job called "build"
   build:
     # The type of runner that the job will run on
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
@@ -35,7 +35,7 @@ jobs:
         run: |
           echo '<?xml version="1.0" encoding="UTF-8" ?>' > test.xml
           echo '<tv generator-info-name="sdg" generator-info-url="http://www.satdreamgr.com">' >> test.xml
-          python test.py >> test.xml
+          python test >> test.xml
           echo '</tv>' >> test.xml
           tv_sort --by-channel --duplicate-error --output new.xml test.xml
           echo '<!-- generated on '`date -u`' -->' >> new.xml
