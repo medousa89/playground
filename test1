@@ -1,0 +1,377 @@
+
+import requests
+import xml.etree.ElementTree as ET
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from urllib.parse import urljoin
+from pathlib import Path
+import argparse
+import sys
+
+
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
+BASE_URL = "https://www.digea.gr"
+
+API_AREAS = BASE_URL + "/el/api/epg/get-perioxes"
+API_CHANNELS = BASE_URL + "/el/api/epg/get-channels"
+API_EVENTS = BASE_URL + "/el/api/epg/get-events"
+
+ATHENS = ZoneInfo("Europe/Athens")
+
+OUTPUT_FILE = "epg.xml"
+DEFAULT_AREA = "pz9"
+
+
+# ==================================================
+# HTTP SESSION
+# ==================================================
+
+session = requests.Session()
+
+session.headers.update({
+    "User-Agent": "Mozilla/5.0",
+    "Accept": "application/json, text/plain, */*",
+    "Referer": BASE_URL + "/"
+})
+
+
+# ==================================================
+# JSON HELPERS
+# ==================================================
+
+def extract_list(data, *keys):
+
+    if isinstance(data, list):
+        return data
+
+    if isinstance(data, dict):
+        for key in keys:
+            if isinstance(data.get(key), list):
+                return data[key]
+
+    raise ValueError(
+        "Unexpected API response structure"
+    )
+
+
+def api_get(url):
+
+    response = session.get(url, timeout=30)
+    response.raise_for_status()
+
+    return response.json()
+
+
+# ==================================================
+# GET AREAS
+# ==================================================
+
+def get_areas():
+
+    data = api_get(API_AREAS)
+
+    return extract_list(
+        data, "data", "areas", "perioxes", "results"
+    )
+
+
+# ==================================================
+# GET CHANNELS
+# ==================================================
+
+def get_channels(area_id):
+
+    data = api_get(API_CHANNELS)
+
+    channels = extract_list(
+        data, "data", "channels", "results"
+    )
+
+    return [
+        ch for ch in channels
+        if str(ch.get("regional_zone_id")) == str(area_id)
+    ]
+
+
+# ==================================================
+# GET EVENTS
+# ==================================================
+
+def get_events(date):
+
+    payload = {
+        "action": "get_events",
+        "date": date
+    }
+
+    response = session.post(
+        API_EVENTS,
+        data=payload,
+        timeout=60
+    )
+
+    response.raise_for_status()
+
+    data = response.json()
+
+    return extract_list(
+        data, "data", "events", "results"
+    )
+
+
+# ==================================================
+# DATETIME CONVERSION
+# ==================================================
+
+def parse_digea_datetime(value):
+
+    dt = datetime.fromisoformat(
+        str(value).replace("Z", "+00:00")
+    )
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ATHENS)
+    else:
+        dt = dt.astimezone(ATHENS)
+
+    return dt.strftime("%Y%m%d%H%M%S %z")
+
+
+# ==================================================
+# ADD CHANNEL
+# ==================================================
+
+def add_channel(root, channel):
+
+    channel_id = str(channel["id"])
+
+    ch = ET.SubElement(
+        root,
+        "channel",
+        {"id": channel_id}
+    )
+
+    ET.SubElement(
+        ch,
+        "display-name",
+        {"lang": "el"}
+    ).text = channel.get("name", channel_id)
+
+    img = channel.get("img")
+
+    if img:
+        logo_url = urljoin(BASE_URL + "/", img)
+
+        ET.SubElement(
+            ch,
+            "icon",
+            {"src": logo_url}
+        )
+
+
+# ==================================================
+# ADD PROGRAMME
+# ==================================================
+
+def add_programme(root, event):
+
+    channel_id = str(event["channel_id"])
+
+    programme = ET.SubElement(
+        root,
+        "programme",
+        {
+            "channel": channel_id,
+            "start": parse_digea_datetime(
+                event["actual_time"]
+            ),
+            "stop": parse_digea_datetime(
+                event["end_time"]
+            )
+        }
+    )
+
+    ET.SubElement(
+        programme,
+        "title",
+        {"lang": "el"}
+    ).text = event.get("title", "")
+
+    synopsis = event.get("long_synopsis", "")
+
+    if synopsis:
+        ET.SubElement(
+            programme,
+            "desc",
+            {"lang": "el"}
+        ).text = synopsis
+
+    # Parental rating
+    parental = event.get("parental_gre")
+
+    if parental not in (None, "", "0", 0):
+        rating = ET.SubElement(
+            programme,
+            "rating",
+            {"system": "DIGEA"}
+        )
+
+        ET.SubElement(
+            rating,
+            "value"
+        ).text = str(parental)
+
+    return programme
+
+
+# ==================================================
+# CREATE XMLTV
+# ==================================================
+
+def create_epg(channels, events):
+
+    root = ET.Element(
+        "tv",
+        {
+            "generator-info-name": "DIGEA XMLTV Generator",
+            "generator-info-url": BASE_URL
+        }
+    )
+
+    # Channels
+    for channel in channels:
+        add_channel(root, channel)
+
+    valid_channel_ids = {
+        str(ch["id"]) for ch in channels
+    }
+
+    # Sort events by channel and start time
+    events = sorted(
+        events,
+        key=lambda e: (
+            str(e.get("channel_id", "")),
+            str(e.get("actual_time", ""))
+        )
+    )
+
+    # Programmes
+    count = 0
+
+    for event in events:
+
+        if str(event.get("channel_id")) not in valid_channel_ids:
+            continue
+
+        if not event.get("actual_time") or not event.get("end_time"):
+            continue
+
+        add_programme(root, event)
+        count += 1
+
+    return ET.ElementTree(root), count
+
+
+# ==================================================
+# MAIN
+# ==================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description="DIGEA to XMLTV EPG generator"
+    )
+
+    parser.add_argument(
+        "--area",
+        default=DEFAULT_AREA,
+        help="DIGEA regional zone ID"
+    )
+
+    parser.add_argument(
+        "--date",
+        default=datetime.now(ATHENS).strftime("%Y-%m-%d"),
+        help="EPG date YYYY-MM-DD"
+    )
+
+    parser.add_argument(
+        "--output",
+        default=OUTPUT_FILE,
+        help="Output XMLTV filename"
+    )
+
+    args = parser.parse_args()
+
+    try:
+
+        print("DIGEA XMLTV Generator")
+        print("=====================")
+
+        print("\n[1] Downloading areas...")
+
+        areas = get_areas()
+
+        for area in areas:
+            print(
+                area.get("id"),
+                area.get("name")
+            )
+
+        print("\n[2] Downloading channels...")
+
+        channels = get_channels(args.area)
+
+        print("Channels:", len(channels))
+
+        if not channels:
+            raise RuntimeError(
+                "No channels found for area " + args.area
+            )
+
+        print("\n[3] Downloading events...")
+
+        events = get_events(args.date)
+
+        print("Total events:", len(events))
+
+        print("\n[4] Creating XMLTV...")
+
+        tree, count = create_epg(
+            channels,
+            events
+        )
+
+        # Pretty XML
+        ET.indent(tree, space="  ")
+
+        tree.write(
+            args.output,
+            encoding="utf-8",
+            xml_declaration=True
+        )
+
+        print("\n=====================")
+        print("SUCCESS!")
+        print("Area:", args.area)
+        print("Date:", args.date)
+        print("Channels:", len(channels))
+        print("Programmes:", count)
+        print("Output:", Path(args.output).resolve())
+
+    except requests.RequestException as exc:
+
+        print("HTTP ERROR:", exc)
+        sys.exit(1)
+
+    except Exception as exc:
+
+        print("ERROR:", exc)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
